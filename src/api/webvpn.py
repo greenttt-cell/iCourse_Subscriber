@@ -7,9 +7,11 @@ Handles:
 """
 
 import html as html_mod
+import hmac
 import re
-from binascii import hexlify, unhexlify
-from urllib.parse import urlparse, urlencode, quote, urljoin
+import time
+from binascii import Error as Base32Error, hexlify, unhexlify
+from urllib.parse import urlparse, urlencode, quote, urljoin, parse_qs
 
 import requests
 from Crypto.Cipher import AES
@@ -18,6 +20,29 @@ from Crypto.Cipher import PKCS1_v1_5
 import base64
 
 from src.runtime import config
+
+
+class SecondFactorError(RuntimeError):
+    """Stop automatic password retries when a second factor needs attention."""
+
+
+def totp_code(secret: str, timestamp: float | None = None) -> str:
+    """Generate a six-digit, 30-second HMAC-SHA1 TOTP (RFC 6238)."""
+    normalized = "".join(secret.split()).upper().rstrip("=")
+    if not normalized:
+        raise SecondFactorError(
+            "Set UIS_TOTP_SECRET to the account's bound TOTP secret "
+            "(a repository secret when running in GitHub Actions)"
+        )
+    try:
+        key = base64.b32decode(normalized + "=" * (-len(normalized) % 8))
+    except (Base32Error, ValueError):
+        raise SecondFactorError("UIS_TOTP_SECRET must be a Base32 TOTP secret") from None
+    counter = int((time.time() if timestamp is None else timestamp) // 30)
+    digest = hmac.digest(key, counter.to_bytes(8, "big"), "sha1")
+    offset = digest[-1] & 0x0F
+    number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{number % 1_000_000:06d}"
 
 
 def encrypt_host(hostname: str) -> str:
@@ -163,7 +188,7 @@ class WebVPNSession:
         self._establish_session(ticket_url)
 
         self.logged_in = True
-        print("[*] WebVPN login successful!")
+        print("[*] WebVPN ticket exchange completed, checking iCourse next.")
         return True
 
     def authenticate_icourse(
@@ -183,14 +208,14 @@ class WebVPNSession:
 
         print("[*] Starting iCourse CAS authentication through WebVPN...")
 
-        # Pre-flight: probe the WebVPN portal.  A cold session redirects to
-        # /login instantly (status 302); a hot session returns 200.  Fail
-        # fast on cold — login_with_retry() in main.py will re-login.
-        warmup = self.session.get(
-            config.WEBVPN_BASE + "/", allow_redirects=False, timeout=5,
-        )
-        if warmup.status_code != 200:
-            raise RuntimeError("WebVPN session cold — re-login needed")
+        # The portal homepage can redirect even when the service is reachable.
+        # Verify the actual iCourse session, including after a fresh CAS login.
+        from src.api.icourse import ICourseClient
+
+        client = ICourseClient(self)
+        if client.check_alive():
+            print("    Verified: iCourse session already active")
+            return True
 
         idp_vpn_base = get_vpn_url(config.IDP_BASE)
 
@@ -221,7 +246,7 @@ class WebVPNSession:
         if not lck:
             raise RuntimeError(
                 f"Failed to extract lck from CAS redirect chain "
-                f"(final URL: {resp.url[:120]})"
+                f"(HTTP {resp.status_code})"
             )
 
         entity_id = config.ICOURSE_BASE
@@ -303,6 +328,10 @@ class WebVPNSession:
                 f"iCourse CAS auth failed (code={data.get('code')})"
             )
 
+        if data.get("second"):
+            data = self._authenticate_totp(
+                data, student_id, lck, entity_id, request_type, via_vpn=True
+            )
         login_token = data.get("loginToken", "")
         if not login_token:
             raise RuntimeError("No loginToken in iCourse CAS response")
@@ -349,22 +378,9 @@ class WebVPNSession:
         )
         print(f"    Status: {resp.status_code}")
 
-        # Verify by making a test API call
-        test_url = get_vpn_url(
-            f"{config.ICOURSE_BASE}/userapi/v1/infosimple"
-        )
-        resp = self.session.get(test_url, timeout=60)
-        if resp.status_code == 200:
-            try:
-                user_data = resp.json()
-                if user_data.get("code") in (0, 200):
-                    print("    Verified: login OK")
-                    print("[*] iCourse authentication successful!")
-                    return True
-            except Exception:
-                pass
-
-        print("    Could not verify iCourse auth via API, proceeding...")
+        if not client.check_alive():
+            raise RuntimeError("iCourse session could not be verified after CAS login")
+        print("[*] iCourse authentication successful!")
         return True
 
     def get(self, url: str, **kwargs) -> requests.Response:
@@ -392,34 +408,34 @@ class WebVPNSession:
     # --- Private authentication steps ---
 
     def _get_auth_context(self) -> tuple[str, str]:
-        """Step 1: GET authenticate endpoint, extract lck from redirect."""
-        service_url = f"{config.WEBVPN_BASE}/login?cas_login=true"
-        url = (
-            f"{config.IDP_BASE}/idp/authCenter/authenticate"
-            f"?service={quote(service_url, safe='')}"
-        )
-        resp = self.session.get(url, allow_redirects=False, timeout=60)
+        """Start at the portal so its cookies are available to the CAS callback."""
+        idp_host = urlparse(config.IDP_BASE).hostname
+        allowed_hosts = {urlparse(config.WEBVPN_BASE).hostname, idp_host}
+        url = f"{config.WEBVPN_BASE}/login?cas_login=true"
+        for _ in range(9):
+            parsed = urlparse(url)
+            if (parsed.scheme != "https" or parsed.hostname not in allowed_hosts
+                    or parsed.port not in (None, 443) or parsed.username is not None
+                    or parsed.password is not None):
+                raise RuntimeError("Unexpected WebVPN authentication redirect")
+            if parsed.hostname == idp_host:
+                params = parse_qs(parsed.query, keep_blank_values=True)
+                for name, values in parse_qs(parsed.fragment.partition("?")[2],
+                                             keep_blank_values=True).items():
+                    params.setdefault(name, []).extend(values)
+                if "lck" in params:
+                    keys = params["lck"]
+                    if (len(keys) != 1 or not keys[0].strip()
+                            or params.get("entityId") != [config.WEBVPN_BASE]):
+                        raise RuntimeError("Invalid WebVPN authentication context")
+                    print("    lck: OK")
+                    return keys[0], config.WEBVPN_BASE
 
-        # Follow redirects manually to extract lck
-        location = resp.headers.get("Location", "")
-        while resp.status_code in (301, 302) and "lck=" not in location:
-            resp = self.session.get(location, allow_redirects=False, timeout=60)
-            location = resp.headers.get("Location", "")
-
-        if resp.status_code in (301, 302):
-            location = resp.headers.get("Location", "")
-
-        # Extract lck parameter
-        lck_match = re.search(r"[?&]lck=([^&]+)", location)
-        if not lck_match:
-            raise RuntimeError(
-                f"Failed to extract lck from redirect (status={resp.status_code})"
-            )
-
-        lck = lck_match.group(1)
-        entity_id = config.WEBVPN_BASE
-        print("    lck: OK")
-        return lck, entity_id
+            with self.session.get(url, allow_redirects=False, timeout=60) as response:
+                if not response.is_redirect:
+                    raise RuntimeError(f"WebVPN login context unavailable (HTTP {response.status_code})")
+                url = urljoin(url, response.headers["Location"])
+        raise RuntimeError("Too many WebVPN authentication redirects")
 
     def _query_auth_methods(
         self, lck: str, entity_id: str
@@ -528,12 +544,76 @@ class WebVPNSession:
             )
 
         # loginToken is at top level, not nested under "data"
+        if data.get("second"):
+            data = self._authenticate_totp(
+                data, student_id, lck, entity_id, request_type
+            )
         login_token = data.get("loginToken", "")
         if not login_token:
             raise RuntimeError("No loginToken in response")
 
         print("    loginToken: OK")
         return login_token
+
+    def _authenticate_totp(
+        self,
+        challenge: dict,
+        student_id: str,
+        lck: str,
+        entity_id: str,
+        request_type: str,
+        *,
+        via_vpn: bool = False,
+    ) -> dict:
+        """Continue a password challenge using the offered OTP module."""
+        if "userAndOtp" not in (challenge.get("moduleCodes") or []):
+            raise SecondFactorError(
+                "Unified authentication requires a second factor but does not offer TOTP"
+            )
+        if not challenge.get("requestNumber") or not challenge.get("authChainCode"):
+            raise SecondFactorError("TOTP challenge is missing its authentication context")
+        code = totp_code(config.TOTP_SECRET)
+        base = get_vpn_url(config.IDP_BASE) if via_vpn else config.IDP_BASE
+        origin = config.WEBVPN_BASE if via_vpn else config.IDP_BASE
+        print("[Login] TOTP second factor...")
+        try:
+            resp = self.session.post(
+                f"{base}/idp/authn/authExecute",
+                json={
+                    "authModuleCode": "userAndOtp",
+                    "authChainCode": challenge["authChainCode"],
+                    "entityId": entity_id,
+                    "requestNumber": challenge["requestNumber"],
+                    "requestType": request_type,
+                    "lck": lck,
+                    "authPara": {
+                        "loginName": challenge.get("userName") or student_id,
+                        "otpCode": code,
+                    },
+                },
+                headers={
+                    "Content-Type": "application/json",
+                    "Referer": f"{base}/ac/",
+                    "Origin": origin,
+                },
+                timeout=60,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError):
+            raise SecondFactorError(
+                "TOTP request failed; automatic login retries stopped"
+            ) from None
+        if not isinstance(data, dict) or str(data.get("code")) != "200":
+            raise SecondFactorError(
+                "TOTP authentication failed; check the bound secret and system clock"
+            )
+        if data.get("second") or not data.get("loginToken"):
+            raise SecondFactorError(
+                "TOTP did not finish authentication; an additional verification step is required"
+            )
+        print("[Login] TOTP OK")
+        return data
 
     def _get_cas_ticket(self, login_token: str) -> str:
         """Step 6: Exchange loginToken for a CAS ticket URL."""
@@ -573,27 +653,18 @@ class WebVPNSession:
         return ticket_url
 
     def _establish_session(self, ticket_url: str):
-        """Step 7: Follow the ticket URL to establish WebVPN session."""
-        for attempt in range(3):
-            try:
-                resp = self.session.get(
-                    ticket_url, allow_redirects=True, timeout=20
-                )
-                if resp.status_code == 200:
-                    print("    Session established.")
-                    return
-                raise RuntimeError(
-                    f"Failed to establish WebVPN session (status={resp.status_code})"
-                )
-            except requests.exceptions.Timeout:
-                has_ticket = any(
-                    "wengine_vpn_ticket" in c.name
-                    for c in self.session.cookies
-                )
-                if has_ticket:
-                    print("    Session cookie set despite timeout.")
-                    return
-                if attempt < 2:
-                    print(f"    Timeout, retrying ({attempt + 2}/3)...")
-                    continue
+        """Exchange the single-use ticket, leaving service verification to CAS."""
+        try:
+            with self.session.get(ticket_url, allow_redirects=True, timeout=90) as response:
+                response.raise_for_status()
+        except requests.Timeout:
+            # A redirect after the exchange can time out after the cookie was
+            # received. Only the iCourse service check can confirm the login.
+            host = urlparse(config.WEBVPN_BASE).hostname
+            if not any(cookie.name.startswith("wengine_vpn_ticket") and cookie.value
+                       and not cookie.is_expired() and cookie.domain.lstrip(".") == host
+                       for cookie in self.session.cookies):
                 raise
+            print("    WebVPN cookie received before timeout; verifying through iCourse.")
+        else:
+            print("    WebVPN ticket exchange completed.")
