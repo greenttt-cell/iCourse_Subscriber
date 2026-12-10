@@ -56,13 +56,19 @@ class WebVPNLoginTests(unittest.TestCase):
         jar = requests.cookies.RequestsCookieJar()
         self.vpn.session.cookies = jar
         ticket = config.WEBVPN_BASE + '/login?ticket=local-fixture'
-        with self.assertRaises(requests.Timeout):
+        with self.assertRaisesRegex(RuntimeError, "ticket exchange timed out"):
             self.vpn._establish_session(ticket)
         self.vpn.session.get.assert_called_once_with(ticket, allow_redirects=True, timeout=90)
         self.vpn.session.get.reset_mock()
         jar.set('wengine_vpn_ticket', 'mock-cookie', domain='webvpn.fudan.edu.cn', path='/')
         self.vpn._establish_session(ticket)
         self.vpn.session.get.assert_called_once_with(ticket, allow_redirects=True, timeout=90)
+
+    def test_ticket_exchange_error_reports_status_without_ticket(self):
+        ticket = config.WEBVPN_BASE + '/login?ticket=local-fixture'
+        self.vpn.session.get.return_value = response(403, url=ticket)
+        with self.assertRaisesRegex(RuntimeError, r'^WebVPN ticket exchange failed \(HTTP 403\)$'):
+            self.vpn._establish_session(ticket)
 
     def test_successful_existing_service_needs_no_portal_homepage(self):
         self.vpn.session.get.return_value = response(data={'code': 0})

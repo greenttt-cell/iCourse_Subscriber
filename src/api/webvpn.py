@@ -656,7 +656,8 @@ class WebVPNSession:
         """Exchange the single-use ticket, leaving service verification to CAS."""
         try:
             with self.session.get(ticket_url, allow_redirects=True, timeout=90) as response:
-                response.raise_for_status()
+                if not response.ok:
+                    raise RuntimeError(f"WebVPN ticket exchange failed (HTTP {response.status_code})")
         except requests.Timeout:
             # A redirect after the exchange can time out after the cookie was
             # received. Only the iCourse service check can confirm the login.
@@ -664,7 +665,9 @@ class WebVPNSession:
             if not any(cookie.name.startswith("wengine_vpn_ticket") and cookie.value
                        and not cookie.is_expired() and cookie.domain.lstrip(".") == host
                        for cookie in self.session.cookies):
-                raise
+                raise RuntimeError("WebVPN ticket exchange timed out") from None
             print("    WebVPN cookie received before timeout; verifying through iCourse.")
+        except requests.RequestException:
+            raise RuntimeError("WebVPN ticket exchange failed") from None
         else:
             print("    WebVPN ticket exchange completed.")
